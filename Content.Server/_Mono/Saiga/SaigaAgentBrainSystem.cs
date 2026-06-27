@@ -23,8 +23,10 @@ namespace Content.Server._Mono.Saiga;
 /// <summary>
 ///     Server-side "brain" for the client AI agent. Reacts event-driven: whenever the agent's
 ///     character hears a player speak, it builds context, asks the local Saiga model for a
-///     structured reply, decides movement deterministically (keywords + object matching), and
-///     pushes the result to that client. Movement itself is executed client-side.
+///     structured reply (JSON with say + actions array via json_schema),
+///     resolves each action's target from the surroundings list, and pushes the result to that client.
+///     Movement and interactions are executed client-side.
+///     Falls back to deterministic keyword parsing if the model returns an empty actions array.
 /// </summary>
 public sealed class SaigaAgentBrainSystem : EntitySystem
 {
@@ -43,18 +45,45 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
     private const float HearingRange = 12f;
     private const int MaxHistory = 8;
     private const int MaxListed = 14;
+    private const int MaxActions = 5;
     private static readonly TimeSpan Cooldown = TimeSpan.FromSeconds(1.5);
+
+    private static readonly HashSet<string> ValidActions = new()
+    {
+        "none", "stop", "follow", "pickup", "pull", "drop",
+        "store", "throw", "swap", "build", "goto",
+    };
+
+    // Actions that need a target entity resolved from nearby.
+    private static readonly HashSet<string> NeedsTarget = new()
+    {
+        "follow", "pickup", "pull", "goto",
+    };
+
+    /// <summary>
+    ///     Actions that are instant — they fire once and finish (no movement/steering).
+    /// </summary>
+    private static readonly HashSet<string> InstantActions = new()
+    {
+        "drop", "store", "throw", "swap", "stop", "none", "build",
+    };
 
     private const string SystemPrompt =
         "Ты — ИИ, управляющий персонажем в Space Station 14. Отвечай коротко и естественно, по-русски. " +
         "Что ты умеешь по просьбе: идти за человеком, подойти к предмету, взять предмет в руку, " +
-        "тащить предмет, уронить его, бросить, убрать в рюкзак, сменить руку, осмотреться вокруг. " +
-        "Если просят что-то из этого — спокойно соглашайся, действие выполнится само; не отказывайся, что «не можешь». " +
+        "тащить предмет, уронить его, бросить, убрать в рюкзак, сменить руку, осмотреться вокруг, построить стену. " +
+        "Если просят что-то из этого — спокойно соглашайся, действия выполнятся сами; не отказывайся, что «не можешь». " +
         "Главное правило: ничего не выдумывай — не сочиняй факты, события и предметы, которых нет. " +
         "Если спрашивают, где что-то находится, или просят подойти к чему-то, чего нет в списке окружения — " +
         "честно скажи, что не видишь этого рядом. Не придумывай местоположения. " +
         "Если чего-то не знаешь — честно скажи, что не знаешь. " +
-        "Отвечай строго одним JSON-объектом: {\"say\": <реплика по-русски>}.";
+        "Отвечай строго одним JSON-объектом: {\"say\": <реплика по-русски>, \"actions\": [{\"action\": <действие>, \"target_name\": <имя цели>}]}.\n" +
+        "Допустимые действия: none (ничего не делать), stop (стоять на месте), follow (идти за объектом/человеком), " +
+        "pickup (взять предмет), pull (тащить предмет), drop (уронить), store (убрать в рюкзак), " +
+        "throw (кинуть), swap (сменить руку), build (построить стену), goto (идти в точку).\n" +
+        "Если нужно подойти к чему-то — используй action \"follow\" и target_name из списка окружения.\n" +
+        "Не выдумывай target_name — бери ТОЛЬКО из списка окружения. Если цели нет — ставь пустую строку.\n" +
+        "Можно указать несколько действий подряд (максимум 5). Они выполнятся последовательно.";
 
     public override void Initialize()
     {
@@ -80,22 +109,20 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
         state.AgentEnabled = true;
         state.Goal = ev.Goal;
 
-        // Per-player inference: route this player's requests to THEIR Ollama, if the server allows it.
+        // Per-player inference: route this player's requests to their own endpoint, if the server allows it.
         if (_cfg.GetCVar(SaigaCVars.AllowClientEndpoint))
         {
             state.Endpoint = ev.Endpoint;
-            state.NumGpu = ev.NumGpu;
         }
         else
         {
             state.Endpoint = "";
-            state.NumGpu = -1;
         }
 
         var listener = EnsureComp<ActiveListenerComponent>(self);
         listener.Range = HearingRange;
 
-        _sawmill.Info($"agent enabled for {ToPrettyString(self)} goal=\"{ev.Goal}\" endpoint=\"{state.Endpoint}\" num_gpu={state.NumGpu}");
+        _sawmill.Info($"agent enabled for {ToPrettyString(self)} goal=\"{ev.Goal}\" endpoint=\"{state.Endpoint}\"");
     }
 
     private void OnHeard(EntityUid uid, SaigaAgentStateComponent state, ListenEvent args)
@@ -136,7 +163,7 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
             var nearby = GetNearby(self);
             var perceptionText = DescribePerception(nearby);
 
-            // Raw log: distinct names with counts, nearest first (e.g. "стена×8; стол×3; мазь×2").
+            // Raw log: distinct names with counts, nearest first.
             var counts = new Dictionary<string, int>();
             var order = new List<string>();
             foreach (var n in nearby)
@@ -150,14 +177,14 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
                 : string.Join("; ", order.Select(nm => counts[nm] > 1 ? $"{nm}×{counts[nm]}" : nm));
 
             string? say;
+            List<AgentStep> steps;
 
             if (IsLookQuery(message))
             {
-                // "Что видишь?" — отвечаем списком восприятия напрямую: мгновенно, без LLM,
-                // без галлюцинаций (это и был самый медленный кейс — 200+ токенов).
                 say = nearby.Count == 0
                     ? "Рядом ничего особенного не вижу."
                     : "Вижу: " + DescribePerception(nearby);
+                steps = new List<AgentStep>();
             }
             else
             {
@@ -166,6 +193,7 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
                 messages.Add(new("user",
                     $"Тебя зовут {MetaData(self).EntityName}.\nЦель: {goal}\nТебе сказали: {heard}\nОкружение: {perceptionText}\nТвоя реплика (только JSON):"));
 
+                // Request with JSON Schema structured output.
                 var action = await RequestActionAsync(messages, state);
                 if (Deleted(self))
                     return;
@@ -184,15 +212,26 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
                 say = action?.Say;
                 if (string.IsNullOrWhiteSpace(say))
                     return; // nothing meaningful to say
+
+                // --- Resolve LLM actions into AgentStep list (with fallback) ---
+                var llmSteps = action?.Actions;
+                if (llmSteps is { Count: > 0 })
+                {
+                    steps = ResolveSteps(llmSteps, state, nearby);
+                }
+                else
+                {
+                    // LLM returned no actions — fall back to keyword table.
+                    _sawmill.Debug("LLM returned empty actions, falling back to keyword table");
+                    steps = FallbackResolveMovement(self, state, message, nearby);
+                }
             }
 
-            // Action decided deterministically (NOT by the model).
-            var (act, target) = ResolveMovement(self, state, message, nearby);
-
-            // --- Перцепционная прослойка в логах: что реально видит игра ---
+            // Log everything.
+            var actionsLog = string.Join("; ", steps.Select(s => $"{s.Action}->{s.Target}"));
             _sawmill.Info($"perception=[{perceptionRaw}]");
-            _sawmill.Info($"heard=[{heard}] -> say=\"{say}\" act={act} target={target}");
-            _saiga.LogTranscript("agent", MetaData(self).EntityName, heard, say, act, target?.ToString(), perceptionRaw);
+            _sawmill.Info($"heard=[{heard}] -> say=\"{say}\" steps=[{actionsLog}]");
+            _saiga.LogTranscript("agent", MetaData(self).EntityName, heard, say, actionsLog, null, perceptionRaw);
 
             state.History.Add(new("user", heard));
             if (!string.IsNullOrWhiteSpace(say))
@@ -200,7 +239,7 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
             while (state.History.Count > MaxHistory)
                 state.History.RemoveAt(0);
 
-            RaiseNetworkEvent(new SaigaAgentDecisionResponseEvent(say, act, target), session);
+            RaiseNetworkEvent(new SaigaAgentDecisionResponseEvent(say, steps), session);
         }
         finally
         {
@@ -209,8 +248,58 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
     }
 
     /// <summary>
+    ///     Resolves each step from the LLM's actions: validates the action, resolves target_name,
+    ///     filters out invalid/none steps.
+    /// </summary>
+    private List<AgentStep> ResolveSteps(List<AgentActionStep> llmSteps, SaigaAgentStateComponent state, List<NearbyEnt> nearby)
+    {
+        var steps = new List<AgentStep>();
+        foreach (var step in llmSteps)
+        {
+            if (steps.Count >= MaxActions)
+                break;
+
+            var act = step.Action?.Trim().ToLowerInvariant() ?? "";
+            if (!ValidActions.Contains(act) || act == "none")
+                continue;
+
+            NetEntity? target = null;
+            var targetName = step.TargetName?.Trim() ?? "";
+
+            if (NeedsTarget.Contains(act) && !string.IsNullOrWhiteSpace(targetName))
+            {
+                var matched = FindApproachTarget(targetName.ToLowerInvariant(), nearby);
+                if (matched is { } uid)
+                    target = GetNetEntity(uid);
+            }
+            else if (act == "follow" && string.IsNullOrWhiteSpace(targetName))
+            {
+                // Follow with no target name = follow the last speaker.
+                if (state.LastSpeaker is { } sp && !Deleted(sp))
+                    target = GetNetEntity(sp);
+            }
+
+            steps.Add(new AgentStep(act, target));
+        }
+        return steps;
+    }
+
+    /// <summary>
+    ///     Falls back to deterministic keyword parsing (old table) when LLM returns no actions.
+    ///     Returns a single-step list for compatibility.
+    /// </summary>
+    private List<AgentStep> FallbackResolveMovement(EntityUid self, SaigaAgentStateComponent state, string message, List<NearbyEnt> nearby)
+    {
+        var (act, target) = ResolveMovement(self, state, message, nearby);
+        if (act == "none")
+            return new List<AgentStep>();
+        return new List<AgentStep> { new(act, target) };
+    }
+
+    /// <summary>
     ///     Decides movement from the spoken text (reliable, not via the model):
     ///     stop / follow the speaker / approach a named nearby object.
+    ///     Used as fallback when the LLM returns "none" or an invalid action.
     /// </summary>
     private (string Act, NetEntity? Target) ResolveMovement(EntityUid self, SaigaAgentStateComponent state, string message, List<NearbyEnt> nearby)
     {
@@ -221,54 +310,45 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
         if (Has("стой", "стоп", "останов", "останься", "оставайся", "подожди", "жди", "не ходи", "не иди", "стоять", "на месте"))
             return ("stop", null);
 
-        // Build a wall/girder where the player points (Stage 1: places the girder with held steel).
         if (Has("построй стен", "построй здесь стен", "собери стен", "поставь стен", "возведи стен", "построй гирдер", "поставь каркас"))
             return ("build", null);
 
-        // Put the held item into her backpack.
         if (Has("в сумк", "в рюкзак", "убери", "спрячь"))
         {
             if (_inventory.TryGetSlotEntity(self, "back", out var bag))
                 return ("store", GetNetEntity(bag.Value));
         }
 
-        // Swap active hand.
         if (Has("смени рук", "поменяй рук", "другую рук", "другая рука", "переключи рук"))
             return ("swap", null);
 
-        // Pick up a named object: "возьми мазь".
         if (Has("возьми", "подними", "подбери", "захвати", "в руку"))
         {
             if (FindApproachTarget(t, nearby) is { } o)
                 return ("pickup", GetNetEntity(o));
         }
 
-        // Pull/drag a named object: "тащи ящик", "тяни".
         if (Has("тащи", "тяни", "волоки", "потяни", "тащить"))
         {
             if (FindApproachTarget(t, nearby) is { } o)
                 return ("pull", GetNetEntity(o));
         }
 
-        // Throw the held item toward whoever asked.
         if (Has("кинь", "швырни", "метни", "брось"))
         {
             if (state.LastSpeaker is { } sp && !Deleted(sp))
                 return ("throw", GetNetEntity(sp));
         }
 
-        // Drop the held item on the floor.
         if (Has("урони", "выброс", "выкинь", "опусти", "на пол", "положи на"))
             return ("drop", null);
 
-        // Follow the speaker.
         if (Has("иди за", "идти за", "за мной", "следуй", "следом", "пойдём", "пойдем", "пошли", "идём", "идем", "прогул", "веди меня", "за мно"))
         {
             if (state.LastSpeaker is { } sp && !Deleted(sp))
                 return ("follow", GetNetEntity(sp));
         }
 
-        // Approach a named object.
         if (Has("подойд", "подойти", "иди к", "идти к", "топай к", "двигай к", "встань у", "встань рядом"))
         {
             if (FindApproachTarget(t, nearby) is { } o)
@@ -301,8 +381,6 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
             {
                 if (word.Length < 4)
                     continue;
-                // Match on a declension-tolerant prefix: "мазь"->"маз" finds "мази",
-                // "холодильник"->"холодильн" finds "холодильнику".
                 var stem = word[..Math.Max(3, word.Length - 2)];
                 if (loweredMessage.Contains(stem) && stem.Length > bestScore)
                 {
@@ -318,7 +396,7 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
     private async Task<AgentAction?> RequestActionAsync(IReadOnlyList<SaigaMessage> messages, SaigaAgentStateComponent state)
     {
         var reply = await _saiga.ChatAsync(messages, jsonFormat: true, source: "agent",
-            endpoint: state.Endpoint, numGpuOverride: state.NumGpu);
+            endpoint: state.Endpoint, jsonSchema: SaigaManager.AgentDecisionSchema);
         if (reply == null)
             return null;
         try
@@ -342,19 +420,15 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
             if (ent == self)
                 continue;
 
-            // Nested entities (her organs/implants, items in bags/pockets/hands, reagents).
             if (_container.IsEntityInContainer(ent))
                 continue;
 
-            // Under-floor stuff she can't see: cables, pipes, disposal.
             if (HasComp<SubFloorHideComponent>(ent))
                 continue;
 
-            // Transient sound-effect entities ("Audio (...)").
             if (HasComp<AudioComponent>(ent))
                 continue;
 
-            // Invisible map markers / spawners — players don't see these.
             if (HasComp<GhostRoleMobSpawnerComponent>(ent)
                 || HasComp<ConditionalSpawnerComponent>(ent)
                 || HasComp<RandomSpawnerComponent>(ent)
@@ -368,19 +442,16 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
             if (pos.MapId != selfPos.MapId)
                 continue;
 
-            // Don't see through walls — require an unoccluded line of sight.
             if (!_examine.InRangeUnOccluded(self, ent, PerceptionRange))
                 continue;
 
             result.Add(new NearbyEnt(ent, meta.EntityName, pos.Position - selfPos.Position));
         }
 
-        // Closest first, so the listed/most-relevant ones win.
         result.Sort((a, b) => a.Delta.LengthSquared().CompareTo(b.Delta.LengthSquared()));
         return result;
     }
 
-    /// <summary>Distinct object names, nearest first, capped — no coordinates (concise, AI-style).</summary>
     private static string DescribePerception(List<NearbyEnt> nearby)
     {
         if (nearby.Count == 0)
@@ -388,7 +459,7 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
 
         var seen = new HashSet<string>();
         var names = new List<string>();
-        foreach (var n in nearby) // nearby is sorted nearest-first
+        foreach (var n in nearby)
         {
             if (seen.Add(n.Name))
                 names.Add(n.Name);
@@ -404,5 +475,12 @@ public sealed class SaigaAgentBrainSystem : EntitySystem
     private sealed class AgentAction
     {
         [JsonPropertyName("say")] public string? Say { get; set; }
+        [JsonPropertyName("actions")] public List<AgentActionStep>? Actions { get; set; }
+    }
+
+    private sealed class AgentActionStep
+    {
+        [JsonPropertyName("action")] public string? Action { get; set; }
+        [JsonPropertyName("target_name")] public string? TargetName { get; set; }
     }
 }

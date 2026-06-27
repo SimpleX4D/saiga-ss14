@@ -28,9 +28,6 @@ public sealed partial class SaigaAgentStateComponent : Component
     /// <summary>Earliest time we may react again (anti-spam).</summary>
     public TimeSpan NextResponse;
 
-    /// <summary>This player's Ollama endpoint (inference on their machine). Empty = server default.</summary>
+    /// <summary>This player's endpoint (inference on their machine). Empty = server default.</summary>
     public string Endpoint = "";
-
-    /// <summary>GPU layers for this player's Ollama. -1 = auto.</summary>
-    public int NumGpu = -1;
 }

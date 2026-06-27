@@ -1,0 +1,46 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SaigaAgentDecision",
+  "description": "Структурированный ответ ИИ-агента для Space Station 14. Модель возвращает реплику и массив действий, которые будут выполнены последовательно.",
+  "type": "object",
+  "properties": {
+    "say": {
+      "type": "string",
+      "description": "Реплика персонажа по-русски. Должна быть естественной, короткой, в роли. Не может быть пустой."
+    },
+    "actions": {
+      "type": "array",
+      "description": "Массив действий, которые персонаж выполнит последовательно (макс. 5).",
+      "items": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Действие персонажа. Выбери одно из:\n• none — ничего не делать, просто ответить\n• stop — остановиться, стоять на месте\n• follow — идти за объектом или человеком. target_name: кто/что\n• pickup — взять предмет в руку. target_name: что взять\n• pull — тащить предмет за собой. target_name: что тащить\n• drop — уронить предмет из руки на пол\n• store — убрать предмет из руки в рюкзак. target_name: рюкзак\n• throw — кинуть предмет в сторону цели. target_name: в кого\n• swap — сменить активную руку\n• build — построить стену (нужна стрелка-указатель)\n• goto — идти в указанную точку. target_name: куда",
+            "enum": [
+              "none",
+              "stop",
+              "follow",
+              "pickup",
+              "pull",
+              "drop",
+              "store",
+              "throw",
+              "swap",
+              "build",
+              "goto"
+            ]
+          },
+          "target_name": {
+            "type": "string",
+            "description": "Имя цели для действия. Берётся ТОЛЬКО из списка окружения. Если цели нет или действие не требует цели — оставь пустую строку. Не выдумывай предметы. Примеры: мазь, огнетушитель, ящик, стол, игрок.",
+            "examples": ["мазь", "огнетушитель", "ящик", "стол"]
+          }
+        },
+        "required": ["action", "target_name"]
+      }
+    }
+  },
+  "required": ["say", "actions"],
+  "additionalProperties": false
+}

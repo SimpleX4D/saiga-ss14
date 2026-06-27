@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using Robust.Shared.Serialization;
 
 namespace Content.Shared._Mono.Saiga;
@@ -12,23 +13,39 @@ public sealed class SaigaAgentEnableEvent : EntityEventArgs
     public bool Enabled { get; }
     public string Goal { get; }
 
-    /// <summary>The player's own Ollama endpoint (inference on their machine). Empty = server default.</summary>
+    /// <summary>The player's own endpoint (inference on their machine). Empty = server default.</summary>
     public string Endpoint { get; }
 
-    /// <summary>GPU layers for the player's Ollama. -1 = auto.</summary>
-    public int NumGpu { get; }
-
-    public SaigaAgentEnableEvent(bool enabled, string goal, string endpoint, int numGpu)
+    public SaigaAgentEnableEvent(bool enabled, string goal, string endpoint)
     {
         Enabled = enabled;
         Goal = goal;
         Endpoint = endpoint;
-        NumGpu = numGpu;
     }
 }
 
 /// <summary>
-///     Sent server -> client: the action the agent should perform this turn.
+///     One step in a sequence of agent actions. Sent server -> client.
+/// </summary>
+[Serializable, NetSerializable]
+public sealed class AgentStep
+{
+    /// <summary>"follow" / "stop" / "pickup" / "drop" / "store" / "throw" / "swap" / "build" / "pull" / "goto".</summary>
+    public string Action { get; }
+
+    /// <summary>Who/what to act on. Null for actions that don't need a target.</summary>
+    public NetEntity? Target { get; }
+
+    public AgentStep(string action, NetEntity? target)
+    {
+        Action = action;
+        Target = target;
+    }
+}
+
+/// <summary>
+///     Sent server -> client: a sequence of actions the agent should perform.
+///     The client executes them one by one.
 /// </summary>
 [Serializable, NetSerializable]
 public sealed class SaigaAgentDecisionResponseEvent : EntityEventArgs
@@ -36,16 +53,12 @@ public sealed class SaigaAgentDecisionResponseEvent : EntityEventArgs
     /// <summary>What to say out loud, or null/empty to stay silent.</summary>
     public string? Say { get; }
 
-    /// <summary>"follow" / "stop" / "none".</summary>
-    public string? Action { get; }
+    /// <summary>Ordered list of actions to perform (max ~5).</summary>
+    public List<AgentStep> Steps { get; }
 
-    /// <summary>Who to follow when Action == "follow" (the one who asked).</summary>
-    public NetEntity? Target { get; }
-
-    public SaigaAgentDecisionResponseEvent(string? say, string? action, NetEntity? target)
+    public SaigaAgentDecisionResponseEvent(string? say, List<AgentStep> steps)
     {
         Say = say;
-        Action = action;
-        Target = target;
+        Steps = steps;
     }
 }

@@ -16,16 +16,22 @@ public sealed class SaigaCVars
         CVarDef.Create("saiga.enabled", false, CVar.SERVERONLY | CVar.ARCHIVE);
 
     /// <summary>
-    ///     Base URL of the Ollama HTTP API (no trailing slash).
+    ///     Base URL of the OpenAI-compatible API (no trailing slash). Example: http://127.0.0.1:1234/v1
     /// </summary>
     public static readonly CVarDef<string> ApiUrl =
-        CVarDef.Create("saiga.api_url", "http://localhost:11434", CVar.SERVERONLY | CVar.ARCHIVE);
+        CVarDef.Create("saiga.api_url", "http://127.0.0.1:1234/v1", CVar.SERVERONLY | CVar.ARCHIVE);
 
     /// <summary>
-    ///     Ollama model tag to use for completions.
+    ///     API key for the OpenAI-compatible endpoint.
+    /// </summary>
+    public static readonly CVarDef<string> ApiKey =
+        CVarDef.Create("saiga.api_key", "sk-lm-r4UlYHYw:nmYR1HlSNwD5C8za8ILr", CVar.SERVERONLY | CVar.ARCHIVE);
+
+    /// <summary>
+    ///     Model name to use for completions.
     /// </summary>
     public static readonly CVarDef<string> Model =
-        CVarDef.Create("saiga.model", "hf.co/QuantFactory/saiga_gemma2_9b-GGUF:Q4_K_S", CVar.SERVERONLY | CVar.ARCHIVE);
+        CVarDef.Create("saiga.model", "google/gemma-4-e4b", CVar.SERVERONLY | CVar.ARCHIVE);
 
     /// <summary>
     ///     Default system prompt prepended to every chat request.
@@ -54,19 +60,10 @@ public sealed class SaigaCVars
         CVarDef.Create("saiga.max_tokens", 256, CVar.SERVERONLY | CVar.ARCHIVE);
 
     /// <summary>
-    ///     Ollama context window (num_ctx). Smaller = less VRAM for the KV cache, so the model is
-    ///     more likely to fit entirely on the GPU. Our prompts are ~1-1.5k tokens.
+    ///     Max tokens for the response (max_tokens). Kept for backwards compatibility, no longer sent to the API.
     /// </summary>
     public static readonly CVarDef<int> NumCtx =
         CVarDef.Create("saiga.num_ctx", 2048, CVar.SERVERONLY | CVar.ARCHIVE);
-
-    /// <summary>
-    ///     Forces how many model layers Ollama offloads to the GPU (num_gpu). A high value
-    ///     (e.g. 999) puts the whole model on the GPU; -1 lets Ollama decide automatically.
-    ///     Use if Ollama leaves layers on the CPU despite free VRAM. Too high + not enough VRAM = OOM.
-    /// </summary>
-    public static readonly CVarDef<int> NumGpu =
-        CVarDef.Create("saiga.num_gpu", -1, CVar.SERVERONLY | CVar.ARCHIVE);
 
     /// <summary>
     ///     If non-empty, every model request appends a row to this CSV file (research metrics).
@@ -85,16 +82,16 @@ public sealed class SaigaCVars
     // --- Client-side AI agent (a client that pilots its own character) ---
 
     /// <summary>
-    ///     Ollama base URL the client agent talks to (no trailing slash). Client-side.
+    ///     OpenAI-compatible API base URL the client agent talks to (no trailing slash). Client-side.
     /// </summary>
     public static readonly CVarDef<string> AgentApiUrl =
-        CVarDef.Create("saiga.agent.api_url", "http://localhost:11434", CVar.CLIENTONLY | CVar.ARCHIVE);
+        CVarDef.Create("saiga.agent.api_url", "http://127.0.0.1:1234/v1", CVar.CLIENTONLY | CVar.ARCHIVE);
 
     /// <summary>
-    ///     Ollama model the client agent uses for decisions. Client-side.
+    ///     Model the client agent uses for decisions. Client-side.
     /// </summary>
     public static readonly CVarDef<string> AgentModel =
-        CVarDef.Create("saiga.agent.model", "hf.co/QuantFactory/saiga_gemma2_9b-GGUF:Q4_K_S", CVar.CLIENTONLY | CVar.ARCHIVE);
+        CVarDef.Create("saiga.agent.model", "google/gemma-4-e4b", CVar.CLIENTONLY | CVar.ARCHIVE);
 
     /// <summary>
     ///     Seconds between agent decisions (perceive -> decide -> act). Client-side.
@@ -124,18 +121,11 @@ public sealed class SaigaCVars
             CVar.CLIENTONLY | CVar.ARCHIVE);
 
     /// <summary>
-    ///     The player's OWN Ollama endpoint, sent to the server so inference runs on THIS player's
+    ///     The player's OWN API endpoint, sent to the server so inference runs on THIS player's
     ///     machine (decentralized). Empty = use the server's default. Client-side.
     /// </summary>
     public static readonly CVarDef<string> AgentEndpoint =
-        CVarDef.Create("saiga.agent.endpoint", "http://localhost:11434", CVar.CLIENTONLY | CVar.ARCHIVE);
-
-    /// <summary>
-    ///     GPU layers (num_gpu) for THIS player's Ollama, sent to the server. -1 = let Ollama decide.
-    ///     Lets each player tune to their own VRAM. Client-side.
-    /// </summary>
-    public static readonly CVarDef<int> AgentNumGpu =
-        CVarDef.Create("saiga.agent.num_gpu", -1, CVar.CLIENTONLY | CVar.ARCHIVE);
+        CVarDef.Create("saiga.agent.endpoint", "http://127.0.0.1:1234/v1", CVar.CLIENTONLY | CVar.ARCHIVE);
 
     /// <summary>
     ///     If true, the server honours a client-supplied Ollama endpoint (inference on the player's
